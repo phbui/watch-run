@@ -12,6 +12,9 @@ license-files = ["LICENSE"]
 authors = [{ name = "Philip Bui", email = "phi.bui@nyu.edu" }]
 requires-python = ">=3.10"
 
+[project.urls]
+Repository = "https://github.com/phbui/watch-until"
+
 [tool.setuptools]
 packages = []
-script-files = ["bin/watch-run"]
+script-files = ["bin/watch-until"]

@@ -1,28 +1,28 @@
-# watch-run
+# watch-until
 
-`watch-run` waits for something in the background and ends with one line that says how the wait ended. It still ends that way when HUP, INT or TERM stops it. When the reader of its output has gone, it still writes its record and runs its notify command. [Limits](#limits) names the cases that leave no line.
+`watch-until` waits for something in the background and ends with one line that says how the wait ended. It still ends that way when HUP, INT or TERM stops it. When the reader of its output has gone, it still writes its record and runs its notify command. [Limits](#limits) names the cases that leave no line.
 
 ## The problem
 
 A script or an agent often starts a job and then polls for its result. A simple loop knows only success. If the job fails, hangs, or the check itself is broken, the loop prints nothing, and nothing is also what it prints while the job is healthy.
 
-`watch-run` has a separate ending and exit code for a job that failed, a job that stopped making progress, a check that cannot answer, and a wait that ran out of time. It also writes a record, so an ending is not lost when nobody was reading the output.
+`watch-until` has a separate ending and exit code for a job that failed, a job that stopped making progress, a check that cannot answer, and a wait that ran out of time. It also writes a record, so an ending is not lost when nobody was reading the output.
 
 ## Install
 
-It needs bash, `ps`, and Python 3.10 or later. It uses only the Python standard library. It is written for Linux and macOS, and for bash 3.2 or later. So far it has been tested on Linux with bash 5.2 only, not on macOS and not with bash 3.2.
+It needs bash, `ps`, and Python 3.10 or later. It uses only the Python standard library. It runs on Linux and macOS with bash 3.2 or later. The tests run on Ubuntu with bash 5.3 and on macOS with its own bash 3.2, both with Python 3.12.
 
-The package is named `watch-until`, because `watch-run` on PyPI is an unrelated project. The command is `watch-run`. The package is not on PyPI, so install it from a checkout with one of these commands:
+Install the command from PyPI with one of these:
 
 ```sh
-uv tool install .
-pipx install .
+uv tool install watch-until
+pipx install watch-until
 ```
 
 The tool is one file, so a copy on your `PATH` works too:
 
 ```sh
-mkdir -p ~/.local/bin && install -m 755 bin/watch-run ~/.local/bin/watch-run
+mkdir -p ~/.local/bin && install -m 755 bin/watch-until ~/.local/bin/watch-until
 ```
 
 ## Example
@@ -31,7 +31,7 @@ The first command stands in for a backup that fails after three seconds.
 
 ```sh
 (sleep 3; echo "error: disk full" > job.log) &
-watch-run --id backup --note "nightly backup" --interval 1 --timeout 60 \
+watch-until --id backup --note "nightly backup" --interval 1 --timeout 60 \
   --ok 'test -f backup.done' \
   --fail 'test -f job.log && grep -q error job.log'
 echo "exit code $?"
@@ -62,14 +62,14 @@ Exit codes 64 and 65 mean that the watch was refused. The reason is on stderr, a
 
 An id may hold only the letters A to Z in either case, digits, dot, underscore and dash, and it may not start with a dot. Any other id is refused with exit code 64.
 
-`WATCH <id> BEAT` lines come every `--beat` seconds, so a quiet watcher can be told from a dead one. `watch-run --help` lists every option.
+`WATCH <id> BEAT` lines come every `--beat` seconds, so a quiet watcher can be told from a dead one. `watch-until --help` lists every option.
 
 ## Broken probes
 
 A probe that cannot run must not look like a probe that says "not yet". Exit codes alone do not separate the two. In the command below the missing program makes the variable empty, and the test then exits 1.
 
 ```sh
-watch-run --id merge --ok '[ "$(jqq -r .state pr.json)" = MERGED ]'
+watch-until --id merge --ok '[ "$(jqq -r .state pr.json)" = MERGED ]'
 ```
 
 ```
@@ -98,22 +98,22 @@ If a probe expects that a command may be missing, silence it with `2>/dev/null` 
 `--detach` runs the watcher in its own session and returns once it is armed. The output goes to a log beside the record.
 
 ```sh
-watch-run --id backup --ok 'test -f backup.done' --detach
-watch-run status
-watch-run ack merge
-watch-run list
+watch-until --id backup --ok 'test -f backup.done' --detach
+watch-until status
+watch-until ack merge
+watch-until list
 ```
 
 `status` shows watchers that are armed, more than two minutes past their deadline, dead without a terminal line, or badly ended and not acknowledged. `status --brief` leaves out the healthy ones. `ack` marks an ending as read.
 
-Records are JSON files in `$WATCH_RUN_DIR`. The default is `$XDG_STATE_HOME/watch-run`, or `~/.local/state/watch-run` when `XDG_STATE_HOME` is not set.
+Records are JSON files in `$WATCH_UNTIL_DIR`. The default is `$XDG_STATE_HOME/watch-until`, or `~/.local/state/watch-until` when `XDG_STATE_HOME` is not set.
 
 ## Notifications
 
-`--notify CMD`, or the variable `WATCH_RUN_NOTIFY`, names a command to run after every ending line but `OK`. It runs even when nobody reads the output any more. The command gets `WATCH_ID`, `WATCH_STATE` and `WATCH_DETAIL` in its environment.
+`--notify CMD`, or the variable `WATCH_UNTIL_NOTIFY`, names a command to run after every ending line but `OK`. It runs even when nobody reads the output any more. The command gets `WATCH_ID`, `WATCH_STATE` and `WATCH_DETAIL` in its environment.
 
 ```sh
-watch-run --id n --ok 'test -f backup.done' --timeout 1 --interval 1 \
+watch-until --id n --ok 'test -f backup.done' --timeout 1 --interval 1 \
   --notify 'echo "$WATCH_ID $WATCH_STATE: $WATCH_DETAIL" >> endings.txt'
 ```
 
