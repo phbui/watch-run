@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-TOOL = str(Path(__file__).resolve().parent.parent / "bin" / "watch-run")
+TOOL = str(Path(__file__).resolve().parent.parent / "bin" / "watch-until")
 TERMINAL = re.compile(r"^WATCH (\S+) (OK|FAIL|TIMEOUT|STALL|BLIND|ENDED) (.*)$", re.M)
 
 
@@ -21,7 +21,7 @@ class Box:
         self.path = path
         self.reg = path / "reg"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
-        self.env["WATCH_RUN_DIR"] = str(self.reg)
+        self.env["WATCH_UNTIL_DIR"] = str(self.reg)
         self.env["TMPDIR"] = str(path)
 
     def cmd(self, *args, **env):
@@ -191,7 +191,7 @@ def test_probe_already_true_is_refused(box, args):
 ])
 def test_usage_errors(box, args):
     r = box.watch(*args)
-    assert r.returncode == 64 and "watch-run: " in r.stderr
+    assert r.returncode == 64 and "watch-until: " in r.stderr
 
 
 def test_help(box):
@@ -213,10 +213,10 @@ def test_note_cannot_forge_a_terminal_line(box):
 
 
 def test_default_folder_is_the_xdg_state_path(box):
-    r = box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_DIR="", XDG_STATE_HOME=str(box.path / "s"))
-    assert r.returncode == 2 and (box.path / "s/watch-run/w.json").exists()
-    r = box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_DIR="", XDG_STATE_HOME="", HOME=str(box.path))
-    assert r.returncode == 2 and (box.path / ".local/state/watch-run/w.json").exists()
+    r = box.watch("--ok", "false", "--timeout", "0", WATCH_UNTIL_DIR="", XDG_STATE_HOME=str(box.path / "s"))
+    assert r.returncode == 2 and (box.path / "s/watch-until/w.json").exists()
+    r = box.watch("--ok", "false", "--timeout", "0", WATCH_UNTIL_DIR="", XDG_STATE_HOME="", HOME=str(box.path))
+    assert r.returncode == 2 and (box.path / ".local/state/watch-until/w.json").exists()
 
 
 def test_heartbeat(box):
@@ -237,10 +237,10 @@ def test_notify_runs_on_a_bad_ending(box):
 
 def test_notify_from_the_environment_and_not_on_ok(box):
     out = box.path / "out"
-    r = box.watch("--ok", "true", "--allow-true-at-arm", WATCH_RUN_NOTIFY=NOTIFY, OUT=str(out))
+    r = box.watch("--ok", "true", "--allow-true-at-arm", WATCH_UNTIL_NOTIFY=NOTIFY, OUT=str(out))
     ending(box, r, "OK", 0)
     assert not out.exists()
-    box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_NOTIFY=NOTIFY, OUT=str(out))
+    box.watch("--ok", "false", "--timeout", "0", WATCH_UNTIL_NOTIFY=NOTIFY, OUT=str(out))
     assert out.exists()
 
 

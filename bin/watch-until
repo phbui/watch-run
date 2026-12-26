@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# watch-run: wait for something in the background and end with one line that says how the wait ended.
+# watch-until: wait for something in the background and end with one line that says how the wait ended.
 #
 # Usage:
-#   watch-run --id ID --ok CMD [--fail CMD] [--progress CMD --stall SECONDS] [options]
-#   watch-run status [--brief]   watchers that are armed, overdue, dead, or ended badly and not acknowledged
-#   watch-run list               every record, with its state and age
-#   watch-run ack ID             acknowledge an ending, so status stops repeating it
+#   watch-until --id ID --ok CMD [--fail CMD] [--progress CMD --stall SECONDS] [options]
+#   watch-until status [--brief]   watchers that are armed, overdue, dead, or ended badly and not acknowledged
+#   watch-until list               every record, with its state and age
+#   watch-until ack ID             acknowledge an ending, so status stops repeating it
 #
 # ID may hold only the letters A to Z in either case, digits, dot, underscore and dash, and may not start with a dot.
 #
@@ -32,8 +32,8 @@
 #   --allow-true-at-arm      arm even if --ok or --fail already exits 0
 #
 # Environment:
-#   WATCH_RUN_DIR      record folder (default $XDG_STATE_HOME/watch-run, or ~/.local/state/watch-run)
-#   WATCH_RUN_NOTIFY   default for --notify
+#   WATCH_UNTIL_DIR      record folder (default $XDG_STATE_HOME/watch-until, or ~/.local/state/watch-until)
+#   WATCH_UNTIL_NOTIFY   default for --notify
 #
 # The watch ends with one line on stdout, WATCH <id> <STATE> <detail>, and this exit code:
 #   OK 0, FAIL 1, TIMEOUT 2, STALL 3, BLIND 4, ENDED 129 (HUP), 130 (INT), 143 (TERM), or 5 (internal error)
@@ -43,8 +43,8 @@
 set -u
 # The WR_ prefix keeps the variables of this script from changing one that a probe reads from the environment.
 WR_SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
-WR_REG="${WATCH_RUN_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/watch-run}"
-WR_DETACHED="${WATCH_RUN_DETACHED:-}"; unset WATCH_RUN_DETACHED
+WR_REG="${WATCH_UNTIL_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/watch-until}"
+WR_DETACHED="${WATCH_UNTIL_DETACHED:-}"; unset WATCH_UNTIL_DETACHED
 
 # All Python lives here, called as: py <command> <args>. Standard library only.
 read -r -d '' WR_PYTHON <<'PY' || true
@@ -129,13 +129,13 @@ def write(path, ident, state, detail, pid, start, deadline, note):
 
 
 def alive(pid):
-    """True when pid is a live watch-run. A reused pid shows another command. A minimal ps shows nothing, so the pid decides."""
+    """True when pid is a live watch-until. A reused pid shows another command. A minimal ps shows nothing, so the pid decides."""
     try:
         os.kill(pid, 0)
     except OSError:
         return False
     r = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return not r.stdout.strip() or b"watch-run" in r.stdout
+    return not r.stdout.strip() or b"watch-until" in r.stdout
 
 
 def armed_pid(path):
@@ -160,7 +160,7 @@ def records(reg):
             with open(path) as f:
                 yield json.load(f)
         except (OSError, ValueError) as e:
-            print("watch-run: cannot read %s: %s" % (path, e), file=sys.stderr)
+            print("watch-until: cannot read %s: %s" % (path, e), file=sys.stderr)
 
 
 def status(reg, brief=""):
@@ -181,7 +181,7 @@ def status(reg, brief=""):
     if rows:
         print("\n".join(rows))
     elif not brief:
-        print("watch-run: nothing needs attention")
+        print("watch-until: nothing needs attention")
 
 
 def list_all(reg):
@@ -195,10 +195,10 @@ def ack(path):
         with open(path) as f:
             d = json.load(f)
     except FileNotFoundError:
-        sys.exit("watch-run: no record at %s" % path)
+        sys.exit("watch-until: no record at %s" % path)
     if d["state"] == "armed":
         if alive(d["pid"]):
-            sys.exit("watch-run: %s is still armed (pid %s), so there is no ending to acknowledge" % (d["id"], d["pid"]))
+            sys.exit("watch-until: %s is still armed (pid %s), so there is no ending to acknowledge" % (d["id"], d["pid"]))
         d["state"], d["detail"] = "ENDED", "pid %s died without a terminal line" % d["pid"]
     d["acked"] = True
     save(path, d)
@@ -209,7 +209,7 @@ globals()[sys.argv[1]](*sys.argv[2:])
 PY
 py() { python3 -I -c "$WR_PYTHON" "$@"; }
 
-die() { echo "watch-run: $1" >&2; exit "${2:-64}"; }
+die() { echo "watch-until: $1" >&2; exit "${2:-64}"; }
 # Print a line on stdout, if it still has a reader. The subshell keeps text that could not be written out of later output.
 say() { (echo "$1") 2>/dev/null; }
 usage() { sed -n '2,/^# SPDX/p' "$WR_SELF" | sed -e '$d' -e 's/^# \{0,1\}//'; }
@@ -226,7 +226,7 @@ report() {  # state detail: the one place that writes a terminal line
   [ "$1" != OK ] && [ -n "$WR_NOTIFY" ] || return 0
   local problem
   problem="$(WATCH_ID="$WR_ID" WATCH_STATE="$1" WATCH_DETAIL="$2" py notify 60 "$WR_NOTIFY")"
-  [ -z "$problem" ] || echo "watch-run: the notify command for $WR_ID failed: $problem" >&2
+  [ -z "$problem" ] || echo "watch-until: the notify command for $WR_ID failed: $problem" >&2
 }
 finish() {  # state detail
   report "$1" "$2"
@@ -292,7 +292,7 @@ detach() {
   local args child gone waited=0
   args=(--id "$WR_ID" --ok "$WR_OK" --fail "$WR_FAIL" --progress "$WR_PROGRESS" --timeout "$WR_TIMEOUT" --interval "$WR_INTERVAL" --stall "$WR_STALL"
         --beat "$WR_BEAT" --probe-timeout "$WR_PROBE_TIMEOUT" --blind-max "$WR_BLIND_MAX" --notify "$WR_NOTIFY" --note "$WR_NOTE")
-  WATCH_RUN_DETACHED=1 python3 -I -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
+  WATCH_UNTIL_DETACHED=1 python3 -I -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
     "$WR_SELF" "${args[@]}" >>"$WR_REG/$WR_ID.log" 2>&1 </dev/null &
   child=$!; WR_HANDED=$child
   while [ "$waited" -lt 100 ]; do  # 20 s for the child to write its own armed record
@@ -308,7 +308,7 @@ detach() {
 }
 
 watch() {
-  WR_ID=""; WR_OK=""; WR_FAIL=""; WR_PROGRESS=""; WR_NOTE=""; WR_NOTIFY="${WATCH_RUN_NOTIFY:-}"; WR_DETACH=0; WR_ALLOW_TRUE=0
+  WR_ID=""; WR_OK=""; WR_FAIL=""; WR_PROGRESS=""; WR_NOTE=""; WR_NOTIFY="${WATCH_UNTIL_NOTIFY:-}"; WR_DETACH=0; WR_ALLOW_TRUE=0
   WR_TIMEOUT=1800; WR_INTERVAL=15; WR_STALL=0; WR_BEAT=120; WR_PROBE_TIMEOUT=60; WR_BLIND_MAX=3
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -317,7 +317,7 @@ watch() {
       --id|--ok|--fail|--progress|--note|--notify) ;;
       --timeout|--interval|--stall|--beat|--probe-timeout|--blind-max)
         case "${2:-}" in ''|*[!0-9]*) die "$1 needs a whole number";; esac;;
-      *) die "unknown argument $1 (see watch-run --help)";;
+      *) die "unknown argument $1 (see watch-until --help)";;
     esac
     [ $# -ge 2 ] || die "$1 needs a value"
     case "$1" in
@@ -328,7 +328,7 @@ watch() {
     esac
     shift 2
   done
-  [ -n "$WR_ID" ] && [ -n "$WR_OK" ] || die "--id and --ok are required (see watch-run --help)"
+  [ -n "$WR_ID" ] && [ -n "$WR_OK" ] || die "--id and --ok are required (see watch-until --help)"
   case "$WR_ID" in .*|*[!A-Za-z0-9._-]*) die "--id may hold only the letters A to Z, digits, dot, underscore and dash, and may not start with a dot";; esac
   [ "$WR_PROBE_TIMEOUT" -ge 1 ] || die "--probe-timeout must be at least 1"
 
@@ -339,7 +339,7 @@ watch() {
   trap 'WR_CODE=143; exit 143' TERM
   trap 'WR_CODE=129; exit 129' HUP
   refuse_live_id
-  WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-run.XXXXXX")" || die "cannot create a temporary file"
+  WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-until.XXXXXX")" || die "cannot create a temporary file"
   [ -n "$WR_DETACHED" ] || arm_check
   [ "$WR_DETACH" = 0 ] || detach
 
@@ -399,7 +399,7 @@ command -v python3 >/dev/null || die "python3 is required"
 case "${1:-}" in
   status) case "${2:-}" in ''|--brief) py status "$WR_REG" "${2:-}";; *) die "unknown argument $2";; esac;;
   list) py list_all "$WR_REG";;
-  ack) [ $# -eq 2 ] || die "usage: watch-run ack ID"; py ack "$WR_REG/$2.json";;
+  ack) [ $# -eq 2 ] || die "usage: watch-until ack ID"; py ack "$WR_REG/$2.json";;
   -h|--help) usage;;
   "") usage >&2; exit 64;;
   *) watch "$@";;
