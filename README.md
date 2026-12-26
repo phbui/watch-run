@@ -54,9 +54,9 @@ The number of seconds varies from run to run. In this example it is 3 or 4, beca
 | `TIMEOUT` | 2 | `--timeout` seconds passed with no other ending. If any polls were blind, the line says how many. |
 | `STALL` | 3 | The last line of the `--progress` probe did not change for `--stall` seconds. |
 | `BLIND` | 4 | A probe could not answer, so the state of the job is unknown. |
-| `ENDED` | 129, 130 or 143 | The watcher was stopped by HUP, INT or TERM, while it was arming or later. |
+| `ENDED` | 129, 130 or 143 | The watcher was stopped by HUP, INT or TERM, while it was arming or later. [Limits](#limits) names one exception at startup. |
 
-After the watch is armed, another signal that ends the watcher, such as USR1, also gives an `ENDED` line, and the exit code is 128 plus the number of the signal. An internal error gives an `ENDED` line and exit code 5.
+After the watch is armed, most other signals that end the watcher, such as USR1, also give an `ENDED` line, and the exit code is 128 plus the number of the signal. PROF, IO, PWR, STKFLT and KILL end it without a line. An internal error in an armed watch gives an `ENDED` line and exit code 5.
 
 Exit codes 64 and 65 mean that the watch was refused. The reason is on stderr, and there is no ending line. Exit code 64 is a usage error, an id that is already armed, or a record that cannot be written. Exit code 65 means that a probe was already true when the watch was armed. In that case the effect is already there or the probe is wrong, so nothing is armed. `--allow-true-at-arm` turns this check off.
 
@@ -129,12 +129,13 @@ A notify command that fails, or runs for more than 60 seconds, is reported on st
 ## Limits
 
 - SIGKILL and a power loss leave no time to print a line. The record of an armed watch stays armed, and `status` shows it as `ENDED-UNREPORTED`.
-- A signal in the first moment, before the arguments are read, ends the command without a line or a record. So does a signal other than HUP, INT and TERM at any time before the watch is armed.
+- A signal in the first moment, while the command starts, can end it without a line or a record. In rare cases the exit code is then 1, or the signal is ignored and the watch goes on. A signal other than HUP, INT and TERM ends the command without a line at any time before the watch is armed. So does an internal error, with exit code 1.
+- INT does not stop a detached watcher. HUP and TERM do.
 - The "command not found" check reads the English messages of bash, dash, ash and zsh. In another language, or when the probe hides its stderr, only exit codes 126 and 127 are seen.
 - A probe that runs but asks the wrong question is not detected.
 - Probes run one after another, so an ending can come late by the time the probes take.
 - Probes have no terminal and no standard input.
-- Two watchers that are armed with the same id at the same instant can both start.
+- Two watchers can both start with the same id when the second is armed while the first still runs its first probes. The later one then takes over the record.
 
 ## Tests
 
