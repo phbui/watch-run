@@ -1,12 +1,25 @@
 # watch-until
 
-`watch-until` waits for something in the background and ends with one line that says how the wait ended. It still ends that way when HUP, INT or TERM stops it. When the reader of its output has gone, it still writes its record and runs its notify command. [Limits](#limits) names the cases that leave no line.
+[![PyPI](https://img.shields.io/pypi/v/watch-until.svg)](https://pypi.org/project/watch-until/)
+[![CI](https://github.com/phbui/watch-until/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/phbui/watch-until/actions/workflows/ci.yaml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/phbui/watch-until/blob/main/LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](#install)
+[![Platform: Linux and macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-blue.svg)](#install)
 
-## The problem
+**Wait for something in the background and end with one line that says how it ended.** You give it a probe for success, and optionally one for failure and one for progress. It polls them, prints one ending line, returns one exit code for each kind of ending, and leaves a record.
 
-A script or an agent often starts a job and then polls for its result. A simple loop knows only success. If the job fails, hangs, or the check itself is broken, the loop prints nothing, and nothing is also what it prints while the job is healthy.
+## Why
 
-`watch-until` has a separate ending and exit code for a job that failed, a job that stopped making progress, a check that cannot answer, and a wait that ran out of time. It also writes a record, so an ending is not lost when nobody was reading the output.
+A script or an agent often starts a job and then polls for its result. A simple loop knows only success. If the job fails, hangs, or the check itself is broken, the loop prints nothing, and nothing is also what it prints while the job is healthy. `watch-until` gives each of those cases its own ending.
+
+## Features
+
+- **Six endings, each with its own exit code.** A job that failed, a job that stopped making progress, a check that cannot answer and a wait that ran out of time all look different. See [Endings](#endings).
+- **Broken checks are caught.** A probe that names a missing program ends the watch as `BLIND` when it is armed. See [Broken probes](#broken-probes).
+- **It still ends with its line when HUP, INT or TERM stops it.** When the reader of its output has gone, it still writes its record and runs its notify command. [Limits](#limits) names the cases that leave no line.
+- **Background use.** `--detach` runs the watcher in its own session, and `status` shows what is armed, overdue, dead or badly ended.
+- **Notifications of your choice.** `--notify` runs your command after every ending but `OK`.
+- **One file.** It needs bash and the Python standard library.
 
 ## Install
 
@@ -25,7 +38,7 @@ The tool is one file, so a copy on your `PATH` works too:
 mkdir -p ~/.local/bin && install -m 755 bin/watch-until ~/.local/bin/watch-until
 ```
 
-## Example
+## Quick start
 
 The first command stands in for a backup that fails after three seconds.
 
@@ -137,12 +150,20 @@ A notify command that fails, or runs for more than 60 seconds, is reported on st
 - Probes have no terminal and no standard input.
 - Two watchers can both start with the same id when the second is armed while the first still runs its first probes. The later one then takes over the record.
 
-## Tests
+## Security
+
+Probes and the notify command run in a shell with your permissions. [SECURITY.md](https://github.com/phbui/watch-until/blob/main/SECURITY.md) lists what the tool runs and stores on your machine, and how to report a vulnerability privately.
+
+## Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](https://github.com/phbui/watch-until/blob/main/CONTRIBUTING.md) says how to run the tests and what a good change looks like.
 
 ```sh
 python3 -m pytest -q
 ```
 
-## License
+## Licence and citation
 
-Apache-2.0
+Apache-2.0, in [LICENSE](https://github.com/phbui/watch-until/blob/main/LICENSE). [CITATION.cff](https://github.com/phbui/watch-until/blob/main/CITATION.cff) gives the citation for this software, and [CHANGELOG.md](https://github.com/phbui/watch-until/blob/main/CHANGELOG.md) tracks releases.
+
+**AI assistance.** Written with Claude Code under my direction.
