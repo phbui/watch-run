@@ -7,6 +7,8 @@
 #   watch-run list               every record, with its state and age
 #   watch-run ack ID             acknowledge an ending, so status stops repeating it
 #
+# ID may hold only the letters A to Z in either case, digits, dot, underscore and dash, and may not start with a dot.
+#
 # Probes (each is run with bash -c):
 #   --ok CMD             exit 0 means the effect is there, exit 1 means not yet
 #   --fail CMD           exit 0 means the job failed
@@ -327,7 +329,7 @@ watch() {
     shift 2
   done
   [ -n "$WR_ID" ] && [ -n "$WR_OK" ] || die "--id and --ok are required (see watch-run --help)"
-  case "$WR_ID" in *[!A-Za-z0-9._-]*) die "--id may hold only letters, digits, dot, underscore and dash";; esac
+  case "$WR_ID" in .*|*[!A-Za-z0-9._-]*) die "--id may hold only the letters A to Z, digits, dot, underscore and dash, and may not start with a dot";; esac
   [ "$WR_PROBE_TIMEOUT" -ge 1 ] || die "--probe-timeout must be at least 1"
 
   WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))

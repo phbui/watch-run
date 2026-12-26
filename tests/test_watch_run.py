@@ -180,6 +180,7 @@ def test_probe_already_true_is_refused(box, args):
     ("--ok", "false", "--probe-timeout", "0"),
     ("--ok", "false", "--nope"),
     ("--ok", "false", "--id", "a/b"),
+    ("--ok", "false", "--id", ".a", "--timeout", "0"),
 ])
 def test_usage_errors(box, args):
     r = box.watch(*args)

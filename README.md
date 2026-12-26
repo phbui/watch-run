@@ -56,6 +56,8 @@ exit code 1
 
 Exit code 64 is a usage error or an id that is already armed. Exit code 65 means that a probe was already true when the watch was armed. In that case the effect is already there or the probe is wrong, so nothing is armed. `--allow-true-at-arm` turns this check off.
 
+An id may hold only the letters A to Z in either case, digits, dot, underscore and dash, and it may not start with a dot. Any other id is refused with exit code 64.
+
 `WATCH <id> BEAT` lines come every `--beat` seconds, so a quiet watcher can be told from a dead one. `watch-run --help` lists every option.
 
 ## Broken probes
