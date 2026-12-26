@@ -49,7 +49,7 @@ exit code 1
 |---|---|---|
 | `OK` | 0 | The `--ok` probe exited 0. |
 | `FAIL` | 1 | The `--fail` probe exited 0. |
-| `TIMEOUT` | 2 | `--timeout` seconds passed with no other ending. |
+| `TIMEOUT` | 2 | `--timeout` seconds passed with no other ending. If any polls were blind, the line says how many. |
 | `STALL` | 3 | The last line of the `--progress` probe did not change for `--stall` seconds. |
 | `BLIND` | 4 | A probe could not answer, so the state of the job is unknown. |
 | `ENDED` | 129, 130 or 143 | The watcher was stopped by HUP, INT or TERM. Any other early exit gives 5. |

@@ -106,6 +106,13 @@ def test_blind_on_probe_timeout(box):
     assert "timed out after 1s" in ending(box, r, "BLIND", 4)
 
 
+def test_timeout_counts_the_blind_polls(box):
+    detail = ending(box, box.watch("--ok", "exit 2", "--timeout", "1"), "TIMEOUT", 2)
+    blind, polls = re.search(r"(\d+) of (\d+) polls blind", detail).groups()
+    assert blind == polls != "0"
+    assert "blind" not in ending(box, box.watch("--ok", "false", "--timeout", "0"), "TIMEOUT", 2)
+
+
 def test_blind_needs_consecutive_polls(box):
     n = box.path / "n"
     r = box.watch("--ok", "echo x >> %s; exit $(( $(wc -l < %s) %% 2 + 1 ))" % (n, n), "--blind-max", "2", "--timeout", "3")
