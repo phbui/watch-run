@@ -275,6 +275,7 @@ def test_detach_outlives_the_caller_and_records_its_ending(box):
     assert box.record()["state"] == "armed"
     flag.touch()
     box.wait_state("OK")
+    wait_for(lambda: TERMINAL.search((box.reg / "w.log").read_text()))  # the record comes before the line
     assert len(TERMINAL.findall((box.reg / "w.log").read_text())) == 1
 
 

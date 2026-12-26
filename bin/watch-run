@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# watch-run: wait for something in the background and always end with one line.
+# watch-run: wait for something in the background and end with one line that says how the wait ended.
 #
 # Usage:
 #   watch-run --id ID --ok CMD [--fail CMD] [--progress CMD --stall SECONDS] [options]
@@ -36,8 +36,8 @@
 #   WATCH_RUN_NOTIFY   default for --notify
 #
 # The watch ends with one line on stdout, WATCH <id> <STATE> <detail>, and this exit code:
-#   OK 0, FAIL 1, TIMEOUT 2, STALL 3, BLIND 4, ENDED 129 (HUP), 130 (INT) or 143 (TERM), or 5
-# Exit 64 is a usage error or an id that is already armed. Exit 65 is a probe that is already true when armed.
+#   OK 0, FAIL 1, TIMEOUT 2, STALL 3, BLIND 4, ENDED 129 (HUP), 130 (INT), 143 (TERM), or 5 (internal error)
+# Exit 64 is a usage error, an id that is already armed, or a record that cannot be written. Exit 65 is a probe that is already true when armed.
 #
 # SPDX-License-Identifier: Apache-2.0
 set -u
