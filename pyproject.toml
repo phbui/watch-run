@@ -4,16 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watch-until"
-version = "0.1.0"
+version = "0.1.1"
 description = "Wait for something in the background and end with one line that says how it ended"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Philip Bui", email = "phi.bui@nyu.edu" }]
+keywords = ["shell", "monitoring", "background jobs", "polling", "coding agents"]
 requires-python = ">=3.10"
 
 [project.urls]
 Repository = "https://github.com/phbui/watch-until"
+Changelog = "https://github.com/phbui/watch-until/blob/main/CHANGELOG.md"
+Issues = "https://github.com/phbui/watch-until/issues"
 
 [tool.setuptools]
 packages = []

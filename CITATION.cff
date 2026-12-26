@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+title: "watch-until"
+abstract: "A command that waits for something in the background, reads probes that you write, and ends with one line and one exit code that say how the wait ended. A probe that cannot run ends the watch as blind."
+authors:
+  - family-names: Bui
+    given-names: Philip
+    affiliation: "New York University"
+repository-code: "https://github.com/phbui/watch-until"
+url: "https://pypi.org/project/watch-until/"
+license: Apache-2.0
+version: 0.1.1
+date-released: "2026-12-26"
+keywords:
+  - shell
+  - monitoring
+  - background jobs
+  - polling
+  - coding agents
