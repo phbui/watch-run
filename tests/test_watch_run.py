@@ -30,9 +30,12 @@ class Box:
     def watch(self, *args, **env):
         return self.cmd("--id", "w", "--interval", "1", *args, **env)
 
+    def launch(self, *args, **env):
+        return subprocess.Popen([TOOL, "--id", "w", "--interval", "1", *args], env={**self.env, **env}, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+
     def start(self, *args):
-        p = subprocess.Popen([TOOL, "--id", "w", "--interval", "1", *args], env=self.env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True)
+        p = self.launch(*args)
         assert " ARMED " in p.stdout.readline()
         return p
 
@@ -46,6 +49,13 @@ class Box:
                 return self.record()
             time.sleep(0.1)
         raise AssertionError("state is %s, not %s" % (self.record()["state"], state))
+
+
+def wait_for(happened):
+    end = time.time() + 10
+    while not happened():
+        assert time.time() < end, "waited 10 s for nothing"
+        time.sleep(0.01)
 
 
 @pytest.fixture
@@ -111,6 +121,44 @@ def test_ended_on_signal_without_waiting_for_the_interval(box, sig, code):
     out, err = p.communicate(timeout=10)
     detail = ending(box, subprocess.CompletedProcess([], p.returncode, out, err), "ENDED", code)
     assert sig.name[3:] in detail
+
+
+@pytest.mark.parametrize("detach", [(), ("--detach",)])
+@pytest.mark.parametrize("sig,code", [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)])
+def test_ended_on_signal_during_the_first_probe(box, sig, code, detach):
+    began, out = box.path / "began", box.path / "out"
+    p = box.launch("--ok", "touch %s; sleep 20" % began, "--notify", 'echo "$WATCH_STATE" >> %s' % out, *detach)
+    wait_for(began.exists)
+    p.send_signal(sig)
+    stdout, err = p.communicate(timeout=10)
+    detail = ending(box, subprocess.CompletedProcess([], p.returncode, stdout, err), "ENDED", code)
+    assert sig.name[3:] in detail and out.read_text() == "ENDED\n"
+
+
+def test_signal_while_detaching_stops_the_new_watcher_too(box):
+    out = box.path / "out"
+    p = box.launch("--ok", "false", "--detach", "--notify", 'echo "$WATCH_STATE" >> %s' % out)
+    wait_for((box.reg / "w.log").exists)
+    p.terminate()
+    stdout, err = p.communicate(timeout=10)
+    ending(box, subprocess.CompletedProcess([], p.returncode, stdout, err), "ENDED", 143)
+    assert out.read_text() == "ENDED\n"
+
+
+def test_signal_while_arming_leaves_the_record_of_a_live_watcher(box):
+    p = box.start("--ok", "false")
+    slow = box.path / "python3"
+    slow.write_text("#!/bin/sh\ntouch %s/began\nsleep 1\nexec %s \"$@\"\n" % (box.path, shutil.which("python3")))
+    slow.chmod(0o755)
+    second = box.launch("--ok", "false", PATH="%s:%s" % (box.path, os.environ["PATH"]))
+    wait_for((box.path / "began").exists)
+    second.terminate()
+    out, err = second.communicate(timeout=10)
+    held = box.record()
+    p.terminate()
+    p.communicate(timeout=10)
+    assert (held["state"], held["pid"]) == ("armed", p.pid)
+    assert second.returncode == 64 and "already armed" in err and out == ""
 
 
 # Arming

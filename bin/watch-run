@@ -217,8 +217,8 @@ write_record() { py write "$WR_REG/$WR_ID.json" "$WR_ID" "$1" "$2" "$$" "$WR_STA
 
 WR_TERMINAL=""
 report() {  # state detail: the one place that writes a terminal line
-  WR_TERMINAL="$1"
   trap '' INT TERM HUP  # a signal from here on must not cut the ending short
+  WR_TERMINAL="$1"
   write_record "$1" "$2"
   say "WATCH $WR_ID $1 $2"
   [ "$1" != OK ] && [ -n "$WR_NOTIFY" ] || return 0
@@ -230,13 +230,30 @@ finish() {  # state detail
   report "$1" "$2"
   case "$1" in OK) exit 0;; FAIL) exit 1;; TIMEOUT) exit 2;; STALL) exit 3;; BLIND) exit 4;; esac
 }
-WR_CODE=5; WR_CHILD=""; WR_ARMED=0
+refuse_live_id() {
+  local holder
+  holder="$(py armed_pid "$WR_REG/$WR_ID.json")"
+  [ -z "$holder" ] || [ "$holder" = "$$" ] || die "$WR_ID is already armed (pid $holder). Stop it first or use another --id."
+}
+WR_CODE=5; WR_CHILD=""; WR_HANDED=""; WR_ARMED=0; WR_OUT=""
 on_exit() {
   local rc=$?
+  trap '' INT TERM HUP
   [ -z "$WR_CHILD" ] || kill "$WR_CHILD" 2>/dev/null
   rm -f "$WR_OUT"
-  [ "$WR_ARMED" = 1 ] && [ -z "$WR_TERMINAL" ] || exit "$rc"
   [ "$rc" -le 128 ] || WR_CODE=$rc
+  [ -z "$WR_TERMINAL" ] || exit "$rc"
+  if [ "$WR_ARMED" = 0 ]; then
+    [ "$WR_CODE" != 5 ] || exit "$rc"  # refused before it was armed, or detached
+    if [ -n "$WR_HANDED" ]; then  # stopped while detaching: the new watcher ends too, and writes the ending if it can
+      kill -TERM "$WR_HANDED" 2>/dev/null; wait "$WR_HANDED" 2>/dev/null
+      if [ "$(py record_pid "$WR_REG/$WR_ID.json")" = "$WR_HANDED" ]; then
+        say "$(grep -E '^WATCH [^ ]+ (OK|FAIL|TIMEOUT|STALL|BLIND|ENDED) ' "$WR_REG/$WR_ID.log" | tail -n 1)"
+        exit "$WR_CODE"
+      fi
+    fi
+    refuse_live_id  # the record of another watcher must stay as it is
+  fi
   local cause="cause unknown"
   [ "$WR_CODE" = 5 ] || cause="signal $(kill -l $((WR_CODE - 128)))"
   report ENDED "stopped before any other ending after $(elapsed)s ($cause)"
@@ -275,7 +292,7 @@ detach() {
         --beat "$WR_BEAT" --probe-timeout "$WR_PROBE_TIMEOUT" --blind-max "$WR_BLIND_MAX" --notify "$WR_NOTIFY" --note "$WR_NOTE")
   WATCH_RUN_DETACHED=1 python3 -I -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
     "$WR_SELF" "${args[@]}" >>"$WR_REG/$WR_ID.log" 2>&1 </dev/null &
-  child=$!
+  child=$!; WR_HANDED=$child
   while [ "$waited" -lt 100 ]; do  # 20 s for the child to write its own armed record
     kill -0 "$child" 2>/dev/null; gone=$?  # read before the record, so a child that armed and ended is not missed
     [ "$(py record_pid "$WR_REG/$WR_ID.json")" != "$child" ] || { say "WATCH $WR_ID DETACHED pid=$child log=$WR_REG/$WR_ID.log"; exit 0; }
@@ -313,16 +330,14 @@ watch() {
   case "$WR_ID" in *[!A-Za-z0-9._-]*) die "--id may hold only letters, digits, dot, underscore and dash";; esac
   [ "$WR_PROBE_TIMEOUT" -ge 1 ] || die "--probe-timeout must be at least 1"
 
-  local holder
-  holder="$(py armed_pid "$WR_REG/$WR_ID.json")"
-  [ -z "$holder" ] || die "$WR_ID is already armed (pid $holder). Stop it first or use another --id."
-  WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-run.XXXXXX")" || die "cannot create a temporary file"
+  WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))
   trap '' PIPE  # when the reader of stdout or stderr has gone, the watch goes on and still records and notifies
   trap on_exit EXIT
   trap 'WR_CODE=130; exit 130' INT
   trap 'WR_CODE=143; exit 143' TERM
   trap 'WR_CODE=129; exit 129' HUP
-  WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))
+  refuse_live_id
+  WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-run.XXXXXX")" || die "cannot create a temporary file"
   [ -n "$WR_DETACHED" ] || arm_check
   [ "$WR_DETACH" = 0 ] || detach
 
