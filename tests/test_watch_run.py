@@ -22,6 +22,7 @@ class Box:
         self.reg = path / "reg"
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
         self.env["WATCH_RUN_DIR"] = str(self.reg)
+        self.env["TMPDIR"] = str(path)
 
     def cmd(self, *args, **env):
         return subprocess.run([TOOL, *args], env={**self.env, **env}, capture_output=True, text=True, timeout=30)
@@ -252,3 +253,99 @@ def test_sigkill_shows_in_status_and_ack_closes_it(box):
     assert "w: ENDED-UNREPORTED" in box.cmd("status", "--brief").stdout
     assert box.cmd("ack", "w").stdout == "acked w ENDED\n"
     assert box.cmd("status", "--brief").stdout == ""
+
+
+# Broken probes
+
+ISSUE_80610 = 'state=$(no-such-jq -r .state <<<"{}"); [ "$state" = MERGED ]'
+
+
+def later(box, probe):
+    """A probe that is sound while arming, then becomes the given probe."""
+    n = box.path / ("n%d" % len(list(box.path.iterdir())))
+    return "if [ -e %s ]; then %s; else touch %s; exit 1; fi" % (n, probe, n)
+
+
+@pytest.mark.parametrize("probe", [
+    ISSUE_80610,                            # exit 1, the message is on stderr
+    "! no-such-pgrep -f job",               # exit 0, which would read as OK
+    "no-such-tool",                         # exit 127
+    "/dev/null",                            # exit 126
+    "sh -c 'no-such-tool || exit 1'",       # the wording of the system sh
+    "if",                                   # not valid shell
+])
+def test_broken_ok_probe_is_blind_at_arm_time(box, probe):
+    r = box.watch("--ok", probe, "--timeout", "2")
+    assert "--ok probe cannot run" in ending(box, r, "BLIND", 4)
+    assert " ARMED " not in r.stdout
+
+
+@pytest.mark.parametrize("message", [
+    "bash: line 1: jq: command not found",
+    "bash: jq: command not found",          # bash 3.2
+    "probe.sh: 3: jq: not found",           # dash
+    "sh: line 0: jq: not found",            # busybox ash
+    "sh: jq: not found",
+    "zsh:1: command not found: jq",
+])
+def test_not_found_wording_of_each_shell(box, message):
+    r = box.watch("--ok", "echo '%s' >&2; exit 1" % message)
+    assert ending(box, r, "BLIND", 4).endswith("cannot run: " + message)
+
+
+@pytest.mark.parametrize("option", ["--fail", "--progress"])
+def test_other_broken_probes_are_blind_at_arm_time(box, option):
+    r = box.watch("--ok", "false", option, "no-such-tool | tail -1", "--timeout", "2")
+    assert option + " probe cannot run" in ending(box, r, "BLIND", 4)
+
+
+def test_broken_probe_is_blind_under_detach_too(box):
+    r = box.watch("--ok", ISSUE_80610, "--detach")
+    ending(box, r, "BLIND", 4)
+
+
+@pytest.mark.parametrize("option", ["--ok", "--fail", "--progress"])
+def test_probe_that_breaks_later_counts_as_blind_polls(box, option):
+    args = {"--ok": "false", option: later(box, ISSUE_80610)}
+    r = box.watch(*[x for pair in args.items() for x in pair], "--blind-max", "2", "--timeout", "8")
+    assert "BLIND-POLL 1/2 %s probe cannot run" % option in r.stdout
+    assert "no-such-jq: command not found" in ending(box, r, "BLIND", 4)
+
+
+def test_fail_wins_over_a_blind_ok_probe(box):
+    r = box.watch("--ok", "exit 2", "--fail", later(box, "true"), "--blind-max", "1")
+    ending(box, r, "FAIL", 1)
+
+
+@pytest.mark.parametrize("probe", [
+    "cat no-such-file | grep -q done",      # the log does not exist yet
+    "echo 'pods \"x\" not found' >&2; exit 1",
+    "no-such-tool 2>/dev/null || false",    # the absence is expected and silenced
+])
+def test_sound_probe_with_stderr_is_not_blind(box, probe):
+    r = box.watch("--ok", probe, "--blind-max", "1", "--timeout", "1")
+    ending(box, r, "TIMEOUT", 2)
+
+
+def test_timeout_shows_what_the_ok_probe_printed_on_stderr(box):
+    r = box.watch("--ok", "echo not logged in >&2; false", "--timeout", "0")
+    assert 'stderr="not logged in"' in ending(box, r, "TIMEOUT", 2)
+
+
+# Liveness
+
+def test_a_reused_pid_does_not_count_as_a_live_watcher(box):
+    box.watch("--ok", "false", "--timeout", "0")
+    box.reg.joinpath("w.json").write_text(json.dumps({**box.record(), "state": "armed", "pid": os.getpid()}))
+    assert "w: ENDED-UNREPORTED" in box.cmd("status").stdout
+
+
+def test_a_minimal_ps_does_not_hide_a_live_watcher(box):
+    ps = box.path / "ps"
+    ps.write_text("#!/bin/sh\nexit 1\n")
+    ps.chmod(0o755)
+    p = box.start("--ok", "false")
+    r = box.cmd("status", PATH="%s:%s" % (box.path, os.environ["PATH"]))
+    p.terminate()
+    p.communicate(timeout=10)
+    assert "w: armed" in r.stdout

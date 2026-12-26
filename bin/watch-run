@@ -12,6 +12,11 @@
 #   --fail CMD           exit 0 means the job failed
 #   --progress CMD       the last line it prints is the current progress
 #
+# A poll is blind, not negative, when a probe cannot answer:
+#   any probe     exit 126 or 127, "command not found" on its stderr whatever its exit code, or no exit in time
+#   --ok only     any other exit code but 0 and 1
+# --blind-max blind polls in a row end the watch as BLIND. A probe that cannot run when the watch is armed ends it at once.
+#
 # Options:
 #   --timeout SECONDS        give up after this long (default 1800)
 #   --interval SECONDS       pause between polls (default 15)
@@ -41,18 +46,21 @@ WR_DETACHED="${WATCH_RUN_DETACHED:-}"; unset WATCH_RUN_DETACHED
 
 # All Python lives here, called as: py <command> <args>. Standard library only.
 read -r -d '' WR_PYTHON <<'PY' || true
-import glob, json, os, signal, subprocess, sys, tempfile, time
+import glob, json, os, re, signal, subprocess, sys, tempfile, time
 
 
 def oneline(text):
     return " ".join("".join(c if c.isprintable() else " " for c in text).split())
 
 
-def last_line(f):
-    """The last non-empty line of a file, read from its final 64 KiB."""
+def lines(f):
+    """The non-empty lines in the final 64 KiB of a file."""
     f.seek(max(0, f.seek(0, 2) - 65536))
-    lines = [oneline(x) for x in f.read().decode("utf-8", "replace").splitlines()]
-    return ([x for x in lines if x] or [""])[-1][:300]
+    return [x for x in (oneline(y)[:300] for y in f.read().decode("utf-8", "replace").splitlines()) if x]
+
+
+def last_line(f):
+    return (lines(f) or [""])[-1]
 
 
 def run(cmd, limit):
@@ -77,15 +85,23 @@ def run(cmd, limit):
         return None, out, err
 
 
+# How bash, dash, ash and zsh report a command that does not exist. The exit code alone cannot tell, because
+# [ "$(missing)" = x ] exits 1 and ! missing exits 0.
+NOT_FOUND = re.compile(r": command not found$|: command not found: \S+$|: (line )?\d+: \S+: not found$|^(\S*/)?\w*sh: \S+: not found$")
+
+
 def probe(kind, limit, cmd):
-    """Print the verdict (yes, no or blind), the reason, and the last line of stdout."""
+    """Print the verdict (yes, no, blind, or broken when the probe cannot run), the reason, and the last line of stdout."""
     rc, out, err = run(cmd, int(limit))
-    if rc is None:
+    missing = [x for x in lines(err) if NOT_FOUND.search(x)]
+    if missing or rc in (126, 127):
+        verdict, why = "broken", "cannot run: %s" % (missing or [last_line(err) or "exit %d" % rc])[-1]
+    elif rc is None:
         verdict, why = "blind", "timed out after %ss" % limit
     elif rc == 0:
         verdict, why = "yes", ""
     elif rc == 1 or kind != "ok":
-        verdict, why = "no", ""
+        verdict, why = "no", last_line(err)
     else:
         verdict, why = "blind", "exit %d: %s" % (rc, last_line(err))
     print(verdict, why, last_line(out), sep="\n")
@@ -111,9 +127,13 @@ def write(path, ident, state, detail, pid, start, deadline, note):
 
 
 def alive(pid):
-    """True when pid is a live watch-run, so a reused pid does not count."""
+    """True when pid is a live watch-run. A reused pid shows another command. A minimal ps shows nothing, so the pid decides."""
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
     r = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return b"watch-run" in r.stdout
+    return not r.stdout.strip() or b"watch-run" in r.stdout
 
 
 def armed_pid(path):
@@ -224,18 +244,25 @@ on_exit() {
 # The redirection is on the child alone, so an ending printed by a trap still reaches stdout.
 await() { "$@" >"$WR_OUT" & WR_CHILD=$!; wait "$WR_CHILD"; WR_CHILD=""; }
 
-probe() {  # ok|fail|progress cmd: sets VERDICT (yes, no, blind), WHY and LAST
+probe() {  # ok|fail|progress cmd: sets WR_VERDICT (yes, no, blind, broken), WR_WHY and WR_LAST
   await python3 -I -c "$WR_PYTHON" probe "$1" "$WR_PROBE_TIMEOUT" "$2"
   { read -r WR_VERDICT; read -r WR_WHY; read -r WR_LAST; } <"$WR_OUT"
   [ -n "$WR_VERDICT" ] || { WR_VERDICT=blind; WR_WHY="the probe runner did not start"; }
 }
 
+arm_probe() {  # ok|fail|progress cmd: runs a probe once and ends the watch if it cannot run
+  local syntax
+  syntax="$(bash -n -c "$2" 2>&1)" || finish BLIND "--$1 probe cannot run: $(printf '%s' "$syntax" | tr '\r\n' '  ')"
+  probe "$1" "$2"
+  [ "$WR_VERDICT" != broken ] || finish BLIND "--$1 probe $WR_WHY"
+}
 arm_check() {
+  [ -z "$WR_PROGRESS" ] || arm_probe progress "$WR_PROGRESS"
   if [ -n "$WR_FAIL" ]; then
-    probe fail "$WR_FAIL"
+    arm_probe fail "$WR_FAIL"
     [ "$WR_VERDICT" != yes ] || [ "$WR_ALLOW_TRUE" = 1 ] || die "not armed: the --fail probe already exits 0, so $WR_ID would end in FAIL at once. Correct the probe, or pass --allow-true-at-arm." 65
   fi
-  probe ok "$WR_OK"
+  arm_probe ok "$WR_OK"
   [ "$WR_VERDICT" != yes ] || [ "$WR_ALLOW_TRUE" = 1 ] || die "not armed: the --ok probe already exits 0, so the effect is already there or the probe is wrong. Pass --allow-true-at-arm to arm anyway." 65
 }
 
@@ -301,17 +328,28 @@ watch() {
   WR_ARMED=1
   echo "WATCH $WR_ID ARMED timeout=${WR_TIMEOUT}s interval=${WR_INTERVAL}s stall=${WR_STALL}s note=\"$WR_NOTE\""
 
-  local blind=0 blind_why="" last="" changed=$WR_START beat=$WR_START t pause
+  local blind=0 blind_why="" last="" shown changed=$WR_START beat=$WR_START t pause
   while :; do
-    blind_why=""
+    blind_why=""; shown=""
     probe ok "$WR_OK"
     case "$WR_VERDICT" in
       yes) finish OK "effect observed after $(elapsed)s";;
-      blind) blind_why="--ok probe: $WR_WHY";;
+      no) [ -z "$WR_WHY" ] || shown=" stderr=\"$WR_WHY\"";;
+      *) blind_why="--ok probe $WR_WHY";;
     esac
     if [ -n "$WR_FAIL" ]; then
       probe fail "$WR_FAIL"
-      [ "$WR_VERDICT" != yes ] || finish FAIL "the --fail probe exited 0 after $(elapsed)s"
+      case "$WR_VERDICT" in
+        yes) finish FAIL "the --fail probe exited 0 after $(elapsed)s";;
+        blind|broken) blind_why="--fail probe $WR_WHY";;
+      esac
+    fi
+    if [ -n "$WR_PROGRESS" ]; then
+      probe progress "$WR_PROGRESS"
+      case "$WR_VERDICT" in
+        blind|broken) blind_why="--progress probe $WR_WHY";;
+        *) [ "$WR_LAST" = "$last" ] || { last="$WR_LAST"; changed=$(now); };;
+      esac
     fi
     if [ -n "$blind_why" ]; then
       blind=$((blind + 1))
@@ -320,18 +358,16 @@ watch() {
     else
       blind=0
     fi
-    if [ -n "$WR_PROGRESS" ]; then
-      probe progress "$WR_PROGRESS"
-      [ "$WR_LAST" = "$last" ] || { last="$WR_LAST"; changed=$(now); }
+    if [ -n "$WR_PROGRESS" ] && [ "$WR_STALL" -gt 0 ]; then
       t=$(( $(now) - changed ))
-      [ "$WR_STALL" -eq 0 ] || [ "$t" -lt "$WR_STALL" ] || finish STALL "no progress for ${t}s, last=\"$last\""
+      [ "$t" -lt "$WR_STALL" ] || finish STALL "no progress for ${t}s, last=\"$last\""
     fi
     t=$(now)
-    [ "$t" -lt "$WR_DEADLINE" ] || finish TIMEOUT "${WR_TIMEOUT}s passed with no other ending, last=\"$last\""
+    [ "$t" -lt "$WR_DEADLINE" ] || finish TIMEOUT "${WR_TIMEOUT}s passed with no other ending, last=\"$last\"$shown"
     if [ $((t - beat)) -ge "$WR_BEAT" ]; then
       beat=$t
       write_record armed "elapsed=$((t - WR_START))s last=\"$last\""
-      echo "WATCH $WR_ID BEAT elapsed=$((t - WR_START))s remaining=$((WR_DEADLINE - t))s last=\"$last\""
+      echo "WATCH $WR_ID BEAT elapsed=$((t - WR_START))s remaining=$((WR_DEADLINE - t))s last=\"$last\"$shown"
     fi
     pause=$((WR_DEADLINE - t)); [ "$pause" -lt "$WR_INTERVAL" ] || pause=$WR_INTERVAL; [ "$pause" -ge 1 ] || pause=1
     await sleep "$pause"
