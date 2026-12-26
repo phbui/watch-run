@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# watch-run: wait for something in the background and always end with one line.
+#
+# Usage:
+#   watch-run --id ID --ok CMD [--fail CMD] [--progress CMD --stall SECONDS] [options]
+#   watch-run status [--brief]   watchers that are armed, overdue, dead, or ended badly and not acknowledged
+#   watch-run list               every record, with its state and age
+#   watch-run ack ID             acknowledge an ending, so status stops repeating it
+#
+# Probes (each is run with bash -c):
+#   --ok CMD             exit 0 means the effect is there, exit 1 means not yet
+#   --fail CMD           exit 0 means the job failed
+#   --progress CMD       the last line it prints is the current progress
+#
+# Options:
+#   --timeout SECONDS        give up after this long (default 1800)
+#   --interval SECONDS       pause between polls (default 15)
+#   --stall SECONDS          end when the progress line has not changed for this long (default 0, off)
+#   --beat SECONDS           time between heartbeat lines (default 120)
+#   --probe-timeout SECONDS  limit for one probe run (default 60)
+#   --blind-max N            blind polls in a row that end the watch (default 3)
+#   --notify CMD             run CMD on every ending but OK, with WATCH_ID, WATCH_STATE and WATCH_DETAIL set
+#   --note TEXT              what this waits for, kept in the record
+#   --detach                 run in the background, in a new session, and return once the watcher is armed
+#   --allow-true-at-arm      arm even if --ok or --fail already exits 0
+#
+# Environment:
+#   WATCH_RUN_DIR      record folder (default $XDG_STATE_HOME/watch-run, or ~/.local/state/watch-run)
+#   WATCH_RUN_NOTIFY   default for --notify
+#
+# The watch ends with one line on stdout, WATCH <id> <STATE> <detail>, and this exit code:
+#   OK 0, FAIL 1, TIMEOUT 2, STALL 3, BLIND 4, ENDED 129 (HUP), 130 (INT) or 143 (TERM), or 5
+# Exit 64 is a usage error or an id that is already armed. Exit 65 is a probe that is already true when armed.
+#
+# SPDX-License-Identifier: Apache-2.0
+set -u
+# The WR_ prefix keeps the variables of this script from changing one that a probe reads from the environment.
+WR_SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+WR_REG="${WATCH_RUN_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/watch-run}"
+WR_DETACHED="${WATCH_RUN_DETACHED:-}"; unset WATCH_RUN_DETACHED
+
+# All Python lives here, called as: py <command> <args>. Standard library only.
+read -r -d '' WR_PYTHON <<'PY' || true
+import glob, json, os, signal, subprocess, sys, tempfile, time
+
+
+def oneline(text):
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+def last_line(f):
+    """The last non-empty line of a file, read from its final 64 KiB."""
+    f.seek(max(0, f.seek(0, 2) - 65536))
+    lines = [oneline(x) for x in f.read().decode("utf-8", "replace").splitlines()]
+    return ([x for x in lines if x] or [""])[-1][:300]
+
+
+def run(cmd, limit):
+    """Run cmd in its own process group. Returns (exit code or None on timeout, stdout file, stderr file)."""
+    out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+
+    def stop(*_):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(p.pid, sig)
+                p.wait(2)
+            except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+                pass
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _: (stop(), sys.exit(128 + n)))
+    try:
+        return p.wait(limit), out, err
+    except subprocess.TimeoutExpired:
+        stop()
+        return None, out, err
+
+
+def probe(kind, limit, cmd):
+    """Print the verdict (yes, no or blind), the reason, and the last line of stdout."""
+    rc, out, err = run(cmd, int(limit))
+    if rc is None:
+        verdict, why = "blind", "timed out after %ss" % limit
+    elif rc == 0:
+        verdict, why = "yes", ""
+    elif rc == 1 or kind != "ok":
+        verdict, why = "no", ""
+    else:
+        verdict, why = "blind", "exit %d: %s" % (rc, last_line(err))
+    print(verdict, why, last_line(out), sep="\n")
+
+
+def notify(limit, cmd):
+    rc, _, err = run(cmd, int(limit))
+    if rc != 0:
+        print("timed out after %ss" % limit if rc is None else "exit %d: %s" % (rc, last_line(err)))
+
+
+def save(path, d):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=1)
+    os.replace(tmp, path)
+
+
+def write(path, ident, state, detail, pid, start, deadline, note):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    save(path, dict(id=ident, state=state, detail=detail, pid=int(pid), started=int(start), deadline=int(deadline),
+                    updated=int(time.time()), note=note, acked=False))
+
+
+def alive(pid):
+    """True when pid is a live watch-run, so a reused pid does not count."""
+    r = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "args="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return b"watch-run" in r.stdout
+
+
+def armed_pid(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return
+    if d["state"] == "armed" and alive(d["pid"]):
+        print(d["pid"])
+
+
+def record_pid(path):
+    if os.path.exists(path):
+        with open(path) as f:
+            print(json.load(f)["pid"])
+
+
+def records(reg):
+    for path in sorted(glob.glob(os.path.join(reg, "*.json"))):
+        try:
+            with open(path) as f:
+                yield json.load(f)
+        except (OSError, ValueError) as e:
+            print("watch-run: cannot read %s: %s" % (path, e), file=sys.stderr)
+
+
+def status(reg, brief=""):
+    now, rows = int(time.time()), []
+    for d in records(reg):
+        i, state, age, left = d["id"], d["state"], now - d["updated"], d["deadline"] - now
+        if state == "armed":
+            if not alive(d["pid"]):
+                rows.append("%s: ENDED-UNREPORTED (pid %s is dead, last update %ds ago, note: %s)" % (i, d["pid"], age, d["note"]))
+            elif left < -120:
+                rows.append("%s: OVERDUE (armed, %ds past its deadline, note: %s)" % (i, -left, d["note"]))
+            elif not brief:
+                rows.append("%s: armed, %ds to its deadline, %s" % (i, left, d["detail"]))
+        elif state != "OK" and not d["acked"]:
+            rows.append("%s: %s %ds ago, not acknowledged: %s" % (i, state, age, d["detail"]))
+        elif not brief and age < 3600:
+            rows.append("%s: %s %ds ago: %s" % (i, state, age, d["detail"]))
+    if rows:
+        print("\n".join(rows))
+    elif not brief:
+        print("watch-run: nothing needs attention")
+
+
+def list_all(reg):
+    for d in records(reg):
+        print("%s: %s %ds ago, %s: %s" % (d["id"], d["state"], int(time.time()) - d["updated"],
+                                          "acked" if d["acked"] else "not acked", d["detail"]))
+
+
+def ack(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        sys.exit("watch-run: no record at %s" % path)
+    if d["state"] == "armed":
+        if alive(d["pid"]):
+            sys.exit("watch-run: %s is still armed (pid %s), so there is no ending to acknowledge" % (d["id"], d["pid"]))
+        d["state"], d["detail"] = "ENDED", "pid %s died without a terminal line" % d["pid"]
+    d["acked"] = True
+    save(path, d)
+    print("acked", d["id"], d["state"])
+
+
+globals()[sys.argv[1]](*sys.argv[2:])
+PY
+py() { python3 -I -c "$WR_PYTHON" "$@"; }
+
+die() { echo "watch-run: $1" >&2; exit "${2:-64}"; }
+usage() { sed -n '2,/^# SPDX/p' "$WR_SELF" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+now() { date +%s; }
+elapsed() { echo $(( $(now) - WR_START )); }
+write_record() { py write "$WR_REG/$WR_ID.json" "$WR_ID" "$1" "$2" "$$" "$WR_START" "$WR_DEADLINE" "$WR_NOTE"; }  # state detail
+
+WR_TERMINAL=""
+report() {  # state detail: the one place that writes a terminal line
+  WR_TERMINAL="$1"
+  trap '' INT TERM HUP  # a signal from here on must not cut the ending short
+  write_record "$1" "$2"
+  echo "WATCH $WR_ID $1 $2"
+  [ "$1" != OK ] && [ -n "$WR_NOTIFY" ] || return 0
+  local problem
+  problem="$(WATCH_ID="$WR_ID" WATCH_STATE="$1" WATCH_DETAIL="$2" py notify 60 "$WR_NOTIFY")"
+  [ -z "$problem" ] || echo "watch-run: the notify command for $WR_ID failed: $problem" >&2
+}
+finish() {  # state detail
+  report "$1" "$2"
+  case "$1" in OK) exit 0;; FAIL) exit 1;; TIMEOUT) exit 2;; STALL) exit 3;; BLIND) exit 4;; esac
+}
+WR_CODE=5; WR_CHILD=""; WR_ARMED=0
+on_exit() {
+  local rc=$?
+  [ -z "$WR_CHILD" ] || kill "$WR_CHILD" 2>/dev/null
+  rm -f "$WR_OUT"
+  [ "$WR_ARMED" = 1 ] && [ -z "$WR_TERMINAL" ] || exit "$rc"
+  [ "$rc" -le 128 ] || WR_CODE=$rc
+  local cause="cause unknown"
+  [ "$WR_CODE" = 5 ] || cause="signal $(kill -l $((WR_CODE - 128)))"
+  report ENDED "stopped before any other ending after $(elapsed)s ($cause)"
+  exit "$WR_CODE"
+}
+# Bash runs a trap at once while it waits for a background child, but only after a foreground child has ended.
+# The redirection is on the child alone, so an ending printed by a trap still reaches stdout.
+await() { "$@" >"$WR_OUT" & WR_CHILD=$!; wait "$WR_CHILD"; WR_CHILD=""; }
+
+probe() {  # ok|fail|progress cmd: sets VERDICT (yes, no, blind), WHY and LAST
+  await python3 -I -c "$WR_PYTHON" probe "$1" "$WR_PROBE_TIMEOUT" "$2"
+  { read -r WR_VERDICT; read -r WR_WHY; read -r WR_LAST; } <"$WR_OUT"
+  [ -n "$WR_VERDICT" ] || { WR_VERDICT=blind; WR_WHY="the probe runner did not start"; }
+}
+
+arm_check() {
+  if [ -n "$WR_FAIL" ]; then
+    probe fail "$WR_FAIL"
+    [ "$WR_VERDICT" != yes ] || [ "$WR_ALLOW_TRUE" = 1 ] || die "not armed: the --fail probe already exits 0, so $WR_ID would end in FAIL at once. Correct the probe, or pass --allow-true-at-arm." 65
+  fi
+  probe ok "$WR_OK"
+  [ "$WR_VERDICT" != yes ] || [ "$WR_ALLOW_TRUE" = 1 ] || die "not armed: the --ok probe already exits 0, so the effect is already there or the probe is wrong. Pass --allow-true-at-arm to arm anyway." 65
+}
+
+detach() {
+  mkdir -p "$WR_REG" || die "cannot create $WR_REG"
+  local args child gone waited=0
+  args=(--id "$WR_ID" --ok "$WR_OK" --fail "$WR_FAIL" --progress "$WR_PROGRESS" --timeout "$WR_TIMEOUT" --interval "$WR_INTERVAL" --stall "$WR_STALL"
+        --beat "$WR_BEAT" --probe-timeout "$WR_PROBE_TIMEOUT" --blind-max "$WR_BLIND_MAX" --notify "$WR_NOTIFY" --note "$WR_NOTE")
+  WATCH_RUN_DETACHED=1 python3 -I -c 'import os, sys; os.setsid(); os.execvp("bash", ["bash"] + sys.argv[1:])' \
+    "$WR_SELF" "${args[@]}" >>"$WR_REG/$WR_ID.log" 2>&1 </dev/null &
+  child=$!
+  while [ "$waited" -lt 100 ]; do  # 20 s for the child to write its own armed record
+    kill -0 "$child" 2>/dev/null; gone=$?  # read before the record, so a child that armed and ended is not missed
+    [ "$(py record_pid "$WR_REG/$WR_ID.json")" != "$child" ] || { echo "WATCH $WR_ID DETACHED pid=$child log=$WR_REG/$WR_ID.log"; exit 0; }
+    if [ "$gone" != 0 ]; then
+      tail -n 5 "$WR_REG/$WR_ID.log" >&2; die "the detached watcher $WR_ID exited before it was armed"
+    fi
+    sleep 0.2; waited=$((waited + 1))
+  done
+  kill -TERM "$child" 2>/dev/null
+  die "the detached watcher $WR_ID was not armed after 20 s, so it was stopped. Log: $WR_REG/$WR_ID.log"
+}
+
+watch() {
+  WR_ID=""; WR_OK=""; WR_FAIL=""; WR_PROGRESS=""; WR_NOTE=""; WR_NOTIFY="${WATCH_RUN_NOTIFY:-}"; WR_DETACH=0; WR_ALLOW_TRUE=0
+  WR_TIMEOUT=1800; WR_INTERVAL=15; WR_STALL=0; WR_BEAT=120; WR_PROBE_TIMEOUT=60; WR_BLIND_MAX=3
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --detach) WR_DETACH=1; shift; continue;;
+      --allow-true-at-arm) WR_ALLOW_TRUE=1; shift; continue;;
+      --id|--ok|--fail|--progress|--note|--notify) ;;
+      --timeout|--interval|--stall|--beat|--probe-timeout|--blind-max)
+        case "${2:-}" in ''|*[!0-9]*) die "$1 needs a whole number";; esac;;
+      *) die "unknown argument $1 (see watch-run --help)";;
+    esac
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case "$1" in
+      --id) WR_ID="$2";; --ok) WR_OK="$2";; --fail) WR_FAIL="$2";; --progress) WR_PROGRESS="$2";; --notify) WR_NOTIFY="$2";;
+      --note) WR_NOTE="$(printf '%s' "$2" | tr '\r\n' '  ')";;
+      --timeout) WR_TIMEOUT=$((10#$2));; --interval) WR_INTERVAL=$((10#$2));; --stall) WR_STALL=$((10#$2));; --beat) WR_BEAT=$((10#$2));;
+      --probe-timeout) WR_PROBE_TIMEOUT=$((10#$2));; --blind-max) WR_BLIND_MAX=$((10#$2));;
+    esac
+    shift 2
+  done
+  [ -n "$WR_ID" ] && [ -n "$WR_OK" ] || die "--id and --ok are required (see watch-run --help)"
+  case "$WR_ID" in *[!A-Za-z0-9._-]*) die "--id may hold only letters, digits, dot, underscore and dash";; esac
+  [ "$WR_PROBE_TIMEOUT" -ge 1 ] || die "--probe-timeout must be at least 1"
+
+  local holder
+  holder="$(py armed_pid "$WR_REG/$WR_ID.json")"
+  [ -z "$holder" ] || die "$WR_ID is already armed (pid $holder). Stop it first or use another --id."
+  WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-run.XXXXXX")" || die "cannot create a temporary file"
+  trap on_exit EXIT
+  trap 'WR_CODE=130; exit 130' INT
+  trap 'WR_CODE=143; exit 143' TERM
+  trap 'WR_CODE=129; exit 129' HUP
+  WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))
+  [ -n "$WR_DETACHED" ] || arm_check
+  [ "$WR_DETACH" = 0 ] || detach
+
+  WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))
+  write_record armed "waiting" || die "cannot write a record in $WR_REG"
+  WR_ARMED=1
+  echo "WATCH $WR_ID ARMED timeout=${WR_TIMEOUT}s interval=${WR_INTERVAL}s stall=${WR_STALL}s note=\"$WR_NOTE\""
+
+  local blind=0 blind_why="" last="" changed=$WR_START beat=$WR_START t pause
+  while :; do
+    blind_why=""
+    probe ok "$WR_OK"
+    case "$WR_VERDICT" in
+      yes) finish OK "effect observed after $(elapsed)s";;
+      blind) blind_why="--ok probe: $WR_WHY";;
+    esac
+    if [ -n "$WR_FAIL" ]; then
+      probe fail "$WR_FAIL"
+      [ "$WR_VERDICT" != yes ] || finish FAIL "the --fail probe exited 0 after $(elapsed)s"
+    fi
+    if [ -n "$blind_why" ]; then
+      blind=$((blind + 1))
+      echo "WATCH $WR_ID BLIND-POLL $blind/$WR_BLIND_MAX $blind_why"
+      [ "$blind" -lt "$WR_BLIND_MAX" ] || finish BLIND "$blind blind polls in a row, $blind_why"
+    else
+      blind=0
+    fi
+    if [ -n "$WR_PROGRESS" ]; then
+      probe progress "$WR_PROGRESS"
+      [ "$WR_LAST" = "$last" ] || { last="$WR_LAST"; changed=$(now); }
+      t=$(( $(now) - changed ))
+      [ "$WR_STALL" -eq 0 ] || [ "$t" -lt "$WR_STALL" ] || finish STALL "no progress for ${t}s, last=\"$last\""
+    fi
+    t=$(now)
+    [ "$t" -lt "$WR_DEADLINE" ] || finish TIMEOUT "${WR_TIMEOUT}s passed with no other ending, last=\"$last\""
+    if [ $((t - beat)) -ge "$WR_BEAT" ]; then
+      beat=$t
+      write_record armed "elapsed=$((t - WR_START))s last=\"$last\""
+      echo "WATCH $WR_ID BEAT elapsed=$((t - WR_START))s remaining=$((WR_DEADLINE - t))s last=\"$last\""
+    fi
+    pause=$((WR_DEADLINE - t)); [ "$pause" -lt "$WR_INTERVAL" ] || pause=$WR_INTERVAL; [ "$pause" -ge 1 ] || pause=1
+    await sleep "$pause"
+  done
+}
+
+command -v python3 >/dev/null || die "python3 is required"
+case "${1:-}" in
+  status) case "${2:-}" in ''|--brief) py status "$WR_REG" "${2:-}";; *) die "unknown argument $2";; esac;;
+  list) py list_all "$WR_REG";;
+  ack) [ $# -eq 2 ] || die "usage: watch-run ack ID"; py ack "$WR_REG/$2.json";;
+  -h|--help) usage;;
+  "") usage >&2; exit 64;;
+  *) watch "$@";;
+esac

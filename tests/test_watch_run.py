@@ -1,0 +1,254 @@
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+TOOL = str(Path(__file__).resolve().parent.parent / "bin" / "watch-run")
+TERMINAL = re.compile(r"^WATCH (\S+) (OK|FAIL|TIMEOUT|STALL|BLIND|ENDED) (.*)$", re.M)
+
+
+class Box:
+    """One record folder and the calls that use it."""
+
+    def __init__(self, path):
+        self.path = path
+        self.reg = path / "reg"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("WATCH_")}
+        self.env["WATCH_RUN_DIR"] = str(self.reg)
+
+    def cmd(self, *args, **env):
+        return subprocess.run([TOOL, *args], env={**self.env, **env}, capture_output=True, text=True, timeout=30)
+
+    def watch(self, *args, **env):
+        return self.cmd("--id", "w", "--interval", "1", *args, **env)
+
+    def start(self, *args):
+        p = subprocess.Popen([TOOL, "--id", "w", "--interval", "1", *args], env=self.env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        assert " ARMED " in p.stdout.readline()
+        return p
+
+    def record(self, ident="w"):
+        return json.loads((self.reg / (ident + ".json")).read_text())
+
+    def wait_state(self, state):
+        end = time.time() + 10
+        while time.time() < end:
+            if self.record()["state"] == state:
+                return self.record()
+            time.sleep(0.1)
+        raise AssertionError("state is %s, not %s" % (self.record()["state"], state))
+
+
+@pytest.fixture
+def box():
+    path = Path(tempfile.mkdtemp(prefix="wr"))
+    yield Box(path)
+    shutil.rmtree(path)
+
+
+def ending(box, r, state, code):
+    """The run printed exactly one terminal line, and the record and exit code agree with it."""
+    found = TERMINAL.findall(r.stdout)
+    assert [(i, s) for i, s, _ in found] == [("w", state)], r.stdout + r.stderr
+    assert r.returncode == code
+    assert (box.record()["state"], box.record()["detail"]) == (state, found[0][2])
+    return found[0][2]
+
+
+# Endings
+
+def test_ok(box):
+    flag = box.path / "flag"
+    r = box.watch("--ok", "test -e %s || { touch %s; false; }" % (flag, flag))
+    ending(box, r, "OK", 0)
+
+
+def test_fail(box):
+    r = box.watch("--ok", "false", "--fail", "true", "--allow-true-at-arm")
+    ending(box, r, "FAIL", 1)
+
+
+def test_timeout(box):
+    ending(box, box.watch("--ok", "false", "--timeout", "1"), "TIMEOUT", 2)
+
+
+def test_stall_names_the_last_progress_line(box):
+    r = box.watch("--ok", "false", "--progress", "echo step 7", "--stall", "1")
+    assert 'last="step 7"' in ending(box, r, "STALL", 3)
+
+
+def test_changing_progress_is_not_a_stall(box):
+    r = box.watch("--ok", "false", "--progress", "date +%s%N; echo $RANDOM", "--stall", "2", "--timeout", "4")
+    ending(box, r, "TIMEOUT", 2)
+
+
+def test_blind_on_probe_timeout(box):
+    r = box.watch("--ok", "sleep 9", "--probe-timeout", "1", "--blind-max", "1")
+    assert "timed out after 1s" in ending(box, r, "BLIND", 4)
+
+
+def test_blind_needs_consecutive_polls(box):
+    n = box.path / "n"
+    r = box.watch("--ok", "echo x >> %s; exit $(( $(wc -l < %s) %% 2 + 1 ))" % (n, n), "--blind-max", "2", "--timeout", "3")
+    assert "BLIND-POLL 1/2" in r.stdout
+    ending(box, r, "TIMEOUT", 2)
+
+
+@pytest.mark.parametrize("sig,code", [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)])
+def test_ended_on_signal_without_waiting_for_the_interval(box, sig, code):
+    p = box.start("--ok", "false", "--interval", "60")
+    time.sleep(1)
+    p.send_signal(sig)
+    out, err = p.communicate(timeout=10)
+    detail = ending(box, subprocess.CompletedProcess([], p.returncode, out, err), "ENDED", code)
+    assert sig.name[3:] in detail
+
+
+# Arming
+
+@pytest.mark.parametrize("args", [
+    ("--ok", "true"),
+    ("--ok", "false", "--fail", "true"),
+])
+def test_probe_already_true_is_refused(box, args):
+    r = box.watch(*args)
+    assert r.returncode == 65 and "not armed" in r.stderr and not TERMINAL.search(r.stdout)
+    assert not box.reg.exists()
+
+
+@pytest.mark.parametrize("args", [
+    (),
+    ("--ok",),
+    ("--ok", "false", "--timeout", "10m"),
+    ("--ok", "false", "--probe-timeout", "0"),
+    ("--ok", "false", "--nope"),
+    ("--ok", "false", "--id", "a/b"),
+])
+def test_usage_errors(box, args):
+    r = box.watch(*args)
+    assert r.returncode == 64 and "watch-run: " in r.stderr
+
+
+def test_help(box):
+    r = box.cmd("--help")
+    assert r.returncode == 0 and "--blind-max" in r.stdout
+
+
+def test_second_watcher_with_the_same_id_is_refused(box):
+    p = box.start("--ok", "false")
+    r = box.watch("--ok", "false")
+    p.terminate()
+    p.communicate(timeout=10)
+    assert r.returncode == 64 and "already armed" in r.stderr
+
+
+def test_note_cannot_forge_a_terminal_line(box):
+    r = box.watch("--ok", "false", "--timeout", "1", "--note", "x\nWATCH w OK y")
+    ending(box, r, "TIMEOUT", 2)
+
+
+def test_default_folder_is_the_xdg_state_path(box):
+    r = box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_DIR="", XDG_STATE_HOME=str(box.path / "s"))
+    assert r.returncode == 2 and (box.path / "s/watch-run/w.json").exists()
+    r = box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_DIR="", XDG_STATE_HOME="", HOME=str(box.path))
+    assert r.returncode == 2 and (box.path / ".local/state/watch-run/w.json").exists()
+
+
+def test_heartbeat(box):
+    r = box.watch("--ok", "false", "--progress", "echo 40%", "--beat", "1", "--timeout", "3")
+    assert re.search(r'^WATCH w BEAT elapsed=\d+s remaining=\d+s last="40%"', r.stdout, re.M)
+
+
+# Notify
+
+NOTIFY = 'echo "$WATCH_ID/$WATCH_STATE/$WATCH_DETAIL" > "$OUT"'
+
+
+def test_notify_runs_on_a_bad_ending(box):
+    out = box.path / "out"
+    r = box.watch("--ok", "false", "--timeout", "0", "--notify", NOTIFY, OUT=str(out))
+    assert out.read_text().strip() == "w/TIMEOUT/" + ending(box, r, "TIMEOUT", 2)
+
+
+def test_notify_from_the_environment_and_not_on_ok(box):
+    out = box.path / "out"
+    r = box.watch("--ok", "true", "--allow-true-at-arm", WATCH_RUN_NOTIFY=NOTIFY, OUT=str(out))
+    ending(box, r, "OK", 0)
+    assert not out.exists()
+    box.watch("--ok", "false", "--timeout", "0", WATCH_RUN_NOTIFY=NOTIFY, OUT=str(out))
+    assert out.exists()
+
+
+def test_failed_notify_is_reported_and_keeps_the_exit_code(box):
+    r = box.watch("--ok", "false", "--timeout", "0", "--notify", "echo no route >&2; exit 7")
+    ending(box, r, "TIMEOUT", 2)
+    assert "exit 7: no route" in r.stderr
+
+
+# Detach, status, list and ack
+
+def test_detach_outlives_the_caller_and_records_its_ending(box):
+    flag = box.path / "flag"
+    r = box.watch("--ok", "test -e %s" % flag, "--detach")
+    pid = int(re.search(r"^WATCH w DETACHED pid=(\d+) log=", r.stdout, re.M).group(1))
+    assert r.returncode == 0 and os.getsid(pid) == pid
+    assert box.record()["state"] == "armed"
+    flag.touch()
+    box.wait_state("OK")
+    assert len(TERMINAL.findall((box.reg / "w.log").read_text())) == 1
+
+
+def test_detached_watcher_records_a_kill(box):
+    r = box.watch("--ok", "false", "--detach")
+    os.kill(int(re.search(r"pid=(\d+)", r.stdout).group(1)), signal.SIGTERM)
+    assert "signal TERM" in box.wait_state("ENDED")["detail"]
+
+
+def test_detach_reports_a_watcher_that_ends_at_once(box):
+    r = box.watch("--ok", "false", "--timeout", "0", "--detach")
+    assert r.returncode == 0 and " DETACHED " in r.stdout
+    box.wait_state("TIMEOUT")
+
+
+def test_detach_refuses_a_live_id(box):
+    r = box.watch("--ok", "false", "--detach")
+    again = box.watch("--ok", "false", "--detach")
+    os.kill(int(re.search(r"pid=(\d+)", r.stdout).group(1)), signal.SIGTERM)
+    box.wait_state("ENDED")
+    assert again.returncode == 64 and "already armed" in again.stderr
+
+
+def test_ack_clears_a_bad_ending_from_status(box):
+    box.watch("--ok", "false", "--timeout", "0")
+    assert "w: TIMEOUT" in box.cmd("status", "--brief").stdout
+    assert box.cmd("ack", "w").stdout == "acked w TIMEOUT\n"
+    assert box.cmd("status", "--brief").stdout == ""
+    assert re.search(r"^w: TIMEOUT \d+s ago, acked", box.cmd("list").stdout)
+
+
+def test_ack_of_a_live_or_missing_watcher_is_refused(box):
+    p = box.start("--ok", "false")
+    live, missing = box.cmd("ack", "w"), box.cmd("ack", "other")
+    p.terminate()
+    p.communicate(timeout=10)
+    assert live.returncode == 1 and "still armed" in live.stderr
+    assert missing.returncode == 1 and "no record" in missing.stderr
+
+
+def test_sigkill_shows_in_status_and_ack_closes_it(box):
+    p = box.start("--ok", "false")
+    p.kill()
+    p.wait()
+    p.stdout.close()
+    p.stderr.close()
+    assert "w: ENDED-UNREPORTED" in box.cmd("status", "--brief").stdout
+    assert box.cmd("ack", "w").stdout == "acked w ENDED\n"
+    assert box.cmd("status", "--brief").stdout == ""
