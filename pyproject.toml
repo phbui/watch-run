@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "watch-until"
-version = "0.1.0"
+version = "0.1.1"
 description = "Wait for something in the background and end with one line that says how it ended"
 readme = "README.md"
 license = "Apache-2.0"
