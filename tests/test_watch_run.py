@@ -194,6 +194,21 @@ def test_failed_notify_is_reported_and_keeps_the_exit_code(box):
     assert "exit 7: no route" in r.stderr
 
 
+# A stdout that nobody reads
+
+@pytest.mark.parametrize("sig,state,code", [(None, "TIMEOUT", 2), (signal.SIGTERM, "ENDED", 143)])
+def test_a_closed_reader_does_not_stop_the_ending(box, sig, state, code):
+    out = box.path / "out"
+    p = box.start("--ok", "false", "--timeout", "2", "--notify", 'echo "$WATCH_STATE" >> %s; exit 7' % out)
+    p.stdout.close()
+    p.stderr.close()
+    if sig:
+        p.send_signal(sig)
+    assert p.wait(10) == code
+    assert out.read_text() == state + "\n"
+    assert box.record()["state"] == state
+
+
 # Detach, status, list and ack
 
 def test_detach_outlives_the_caller_and_records_its_ending(box):

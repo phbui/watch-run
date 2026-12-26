@@ -208,6 +208,8 @@ PY
 py() { python3 -I -c "$WR_PYTHON" "$@"; }
 
 die() { echo "watch-run: $1" >&2; exit "${2:-64}"; }
+# Print a line on stdout, if it still has a reader. The subshell keeps text that could not be written out of later output.
+say() { (echo "$1") 2>/dev/null; }
 usage() { sed -n '2,/^# SPDX/p' "$WR_SELF" | sed -e '$d' -e 's/^# \{0,1\}//'; }
 now() { date +%s; }
 elapsed() { echo $(( $(now) - WR_START )); }
@@ -218,7 +220,7 @@ report() {  # state detail: the one place that writes a terminal line
   WR_TERMINAL="$1"
   trap '' INT TERM HUP  # a signal from here on must not cut the ending short
   write_record "$1" "$2"
-  echo "WATCH $WR_ID $1 $2"
+  say "WATCH $WR_ID $1 $2"
   [ "$1" != OK ] && [ -n "$WR_NOTIFY" ] || return 0
   local problem
   problem="$(WATCH_ID="$WR_ID" WATCH_STATE="$1" WATCH_DETAIL="$2" py notify 60 "$WR_NOTIFY")"
@@ -276,7 +278,7 @@ detach() {
   child=$!
   while [ "$waited" -lt 100 ]; do  # 20 s for the child to write its own armed record
     kill -0 "$child" 2>/dev/null; gone=$?  # read before the record, so a child that armed and ended is not missed
-    [ "$(py record_pid "$WR_REG/$WR_ID.json")" != "$child" ] || { echo "WATCH $WR_ID DETACHED pid=$child log=$WR_REG/$WR_ID.log"; exit 0; }
+    [ "$(py record_pid "$WR_REG/$WR_ID.json")" != "$child" ] || { say "WATCH $WR_ID DETACHED pid=$child log=$WR_REG/$WR_ID.log"; exit 0; }
     if [ "$gone" != 0 ]; then
       tail -n 5 "$WR_REG/$WR_ID.log" >&2; die "the detached watcher $WR_ID exited before it was armed"
     fi
@@ -315,6 +317,7 @@ watch() {
   holder="$(py armed_pid "$WR_REG/$WR_ID.json")"
   [ -z "$holder" ] || die "$WR_ID is already armed (pid $holder). Stop it first or use another --id."
   WR_OUT="$(mktemp "${TMPDIR:-/tmp}/watch-run.XXXXXX")" || die "cannot create a temporary file"
+  trap '' PIPE  # when the reader of stdout or stderr has gone, the watch goes on and still records and notifies
   trap on_exit EXIT
   trap 'WR_CODE=130; exit 130' INT
   trap 'WR_CODE=143; exit 143' TERM
@@ -326,7 +329,7 @@ watch() {
   WR_START=$(now); WR_DEADLINE=$((WR_START + WR_TIMEOUT))
   write_record armed "waiting" || die "cannot write a record in $WR_REG"
   WR_ARMED=1
-  echo "WATCH $WR_ID ARMED timeout=${WR_TIMEOUT}s interval=${WR_INTERVAL}s stall=${WR_STALL}s note=\"$WR_NOTE\""
+  say "WATCH $WR_ID ARMED timeout=${WR_TIMEOUT}s interval=${WR_INTERVAL}s stall=${WR_STALL}s note=\"$WR_NOTE\""
 
   local blind=0 blind_why="" last="" shown changed=$WR_START beat=$WR_START t pause
   while :; do
@@ -353,7 +356,7 @@ watch() {
     fi
     if [ -n "$blind_why" ]; then
       blind=$((blind + 1))
-      echo "WATCH $WR_ID BLIND-POLL $blind/$WR_BLIND_MAX $blind_why"
+      say "WATCH $WR_ID BLIND-POLL $blind/$WR_BLIND_MAX $blind_why"
       [ "$blind" -lt "$WR_BLIND_MAX" ] || finish BLIND "$blind blind polls in a row, $blind_why"
     else
       blind=0
@@ -367,7 +370,7 @@ watch() {
     if [ $((t - beat)) -ge "$WR_BEAT" ]; then
       beat=$t
       write_record armed "elapsed=$((t - WR_START))s last=\"$last\""
-      echo "WATCH $WR_ID BEAT elapsed=$((t - WR_START))s remaining=$((WR_DEADLINE - t))s last=\"$last\"$shown"
+      say "WATCH $WR_ID BEAT elapsed=$((t - WR_START))s remaining=$((WR_DEADLINE - t))s last=\"$last\"$shown"
     fi
     pause=$((WR_DEADLINE - t)); [ "$pause" -lt "$WR_INTERVAL" ] || pause=$WR_INTERVAL; [ "$pause" -ge 1 ] || pause=1
     await sleep "$pause"
