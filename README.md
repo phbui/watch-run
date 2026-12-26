@@ -10,7 +10,7 @@ A script or an agent often starts a job and then polls for its result. A simple 
 
 ## Install
 
-It needs bash, `ps`, and Python 3.10 or later. It uses only the Python standard library. It is written for Linux and macOS, and for bash 3.2 or later. So far it has been tested on Linux with bash 5.2 only, not on macOS and not with bash 3.2.
+It needs bash, `ps`, and Python 3.10 or later. It uses only the Python standard library. It runs on Linux and macOS with bash 3.2 or later. The tests run on Ubuntu with bash 5.3 and on macOS with its own bash 3.2, both with Python 3.12.
 
 Install the command from PyPI with one of these:
 
